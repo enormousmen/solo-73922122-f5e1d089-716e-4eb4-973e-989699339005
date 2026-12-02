@@ -12,7 +12,7 @@
       <div class="logo-badge">DNS</div>
       <div>
         <h1>单区辅 DNS 演练台</h1>
-        <p class="subtitle">Flask 控制台 · 本地 UDP 5353 应答 · 模拟主区 / SOA 核对 / 分块传送 / 虚拟时钟 / 过期 SERVFAIL</p>
+        <p class="subtitle">Flask 控制台 · 本地 UDP 5353 应答 · 模拟主区 / SOA 核对 / 分块传送 / 虚拟时钟 / 过期 SERVFAIL / NS 委派转介与胶水核对</p>
       </div>
     </div>
     <div class="topbadges">
@@ -178,13 +178,19 @@
         <button type="button" class="chip" data-q="www.example.test">www</button>
         <button type="button" class="chip" data-q="mail.example.test">mail</button>
         <button type="button" class="chip" data-q="ns1.example.test">ns1</button>
+        <button type="button" class="chip" data-q="lab.example.test">lab（委派）</button>
+        <button type="button" class="chip" data-q="host.lab.example.test">host.lab（委派下）</button>
         <button type="button" class="chip" data-q="example.test">@ apex</button>
       </div>
       <div id="dns-result" class="dns-result">
         <p class="muted">尚未查询。控制台后端会向容器内 <span class="mono">127.0.0.1:5353</span> 发送真实 UDP DNS 报文；
           宿主也可执行 <span class="mono">python3 scripts/dig_lite.py</span> 或
-          <span class="mono">dig -p 5353 @127.0.0.1 www.example.test A</span>。</p>
+          <span class="mono">dig -p 5353 @127.0.0.1 www.example.test A</span>。
+          命中委派时返回 <b>NOERROR + AA=0</b> 转介：应答段留空，权威段列 NS，附加段列子树内 A 胶水。</p>
       </div>
+
+      <h3>委派与胶水核对 <span class="tag" id="deleg-count"></span></h3>
+      <div id="deleg-box" class="deleg-box"></div>
 
       <h3>演练事件日志 <span class="tag" id="log-count"></span></h3>
       <div class="log-console" id="log-console" aria-live="polite"></div>
@@ -201,6 +207,14 @@
         <li><b>传送中观察：</b>进度条分块推进；此时反复查询仍是旧地址 <code>10.0.0.11</code>——上一份完整区域照常服务。点「暂停」进度冻结、「继续」恢复。</li>
         <li><b>中断与重试：</b>点「中断传送」，任务状态变红、暂存丢弃；点「重试断传」，收齐后整区原子替换并续期，查询得到 <code>10.0.0.99</code>。</li>
         <li><b>断传叠加过期：</b>再次改记录/发布/同步后立即中断，推进时钟越过 Expire → 查询 <span class="text-bad">SERVFAIL</span>；重试完成后新区提交并续期 → 恢复 <span class="text-ok">NOERROR</span>。</li>
+      </ol>
+      <h3>委派 lab.example.test 切换剧本（核对辅 DNS 转介）</h3>
+      <ol class="steps">
+        <li><b>建委派（缺胶水，应被拒绝）：</b>在①新增 NS 记录：名称 <code>lab</code>、类型 <code>NS</code>、值 <code>ns1.lab.example.test.</code>，发布新版本并同步。新区收齐后胶水检查失败，任务标红「拒绝切换」，<b>辅区保留旧 serial 与到期时间</b>，下方委派面板提示缺胶水。</li>
+        <li><b>直接重试仍被拒绝：</b>点「重试断传」，同一份缺胶水区再次被拒（可反复验证）。</li>
+        <li><b>补齐胶水：</b>再新增 A 记录：名称 <code>ns1.lab</code>、值 <code>10.0.1.53</code>，发布并「重试断传」→ 检查通过、整区替换。</li>
+        <li><b>核对 UDP 转介：</b>查询 <code>lab.example.test</code> 或 <code>host.lab.example.test</code> 的 A/NS/SOA → <span class="text-ok">NOERROR、AA=0、应答段为空</span>；权威段列 <code>lab.example.test NS ns1.lab.example.test</code>，附加段列胶水 <code>ns1.lab.example.test A 10.0.1.53</code>。即使父区在 <code>lab</code> 上另配了 A 记录，仍返回该转介。</li>
+        <li><b>区外 NS 无需胶水：</b>若 NS 目标在委派子树之外（如 <code>ns.other.example.</code>），不要求胶水，附加段允许为空、切换正常通过。</li>
       </ol>
     </section>
   </main>

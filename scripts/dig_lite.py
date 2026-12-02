@@ -46,13 +46,30 @@ def main() -> int:
         f";; ->>HEADER<<- id={msg['id']} flags=0x{msg['flags']:04x} "
         f"rcode={msg['rcode_name']} aa={msg['aa']} rd={msg['rd']}"
     )
+    print(f"; flags: QR=1 AA={1 if msg['aa'] else 0} "
+          f"ANCOUNT={len(msg['answers'])} NSCOUNT={len(msg['authorities'])} "
+          f"ARCOUNT={len(msg['additionals'])}")
     for q in msg["questions"]:
         print(f"; QUESTION SECTION: {q['name']} {TYPE_NAMES.get(q['qtype'], q['qtype'])}")
-    for ans in msg["answers"]:
-        print(
-            f"{ans['name']:<30} {ans['ttl']:>6} IN {ans['type_name']:<5} {ans['data']}"
-        )
-    if not msg["answers"]:
+    if msg["answers"]:
+        print(";; ANSWER SECTION:")
+        for ans in msg["answers"]:
+            print(
+                f"{ans['name']:<30} {ans['ttl']:>6} IN {ans['type_name']:<5} {ans['data']}"
+            )
+    if msg["authorities"]:
+        print(";; AUTHORITY SECTION:")
+        for ans in msg["authorities"]:
+            print(
+                f"{ans['name']:<30} {ans['ttl']:>6} IN {ans['type_name']:<5} {ans['data']}"
+            )
+    if msg["additionals"]:
+        print(";; ADDITIONAL SECTION:")
+        for ans in msg["additionals"]:
+            print(
+                f"{ans['name']:<30} {ans['ttl']:>6} IN {ans['type_name']:<5} {ans['data']}"
+            )
+    if not (msg["answers"] or msg["authorities"] or msg["additionals"]):
         print("; (no answer records)")
     return 0 if msg["rcode"] in (0, 3) else 1
 

@@ -156,6 +156,8 @@ def create_app(engine: DrillEngine) -> Flask:
                 "rcode_name": message["rcode_name"],
                 "aa": message["aa"],
                 "answers": message["answers"],
+                "authorities": message["authorities"],
+                "additionals": message["additionals"],
             }
         )
 

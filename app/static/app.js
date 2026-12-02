@@ -170,6 +170,9 @@ function renderTransfer(t) {
     if (t.status === "complete") bar.classList.add("done");
     if (t.status === "interrupted" || t.status === "failed") bar.classList.add("error");
     meta.textContent = `任务 ${t.id}｜当前块：${t.current}${t.error ? `｜错误：${t.error}` : ""}`;
+    if (t.status === "failed" && t.error) {
+      meta.innerHTML = `任务 ${t.id}｜<span class="text-bad">拒绝切换：${escapeHtml(t.error)}</span><br>旧区与到期时间保持不变，补齐胶水后点「重试断传」。`;
+    }
   }
 
   const active = t && (t.status === "running" || t.status === "paused");
@@ -217,37 +220,45 @@ function renderLog(logs) {
   $("#log-count").textContent = `${logs.length} 条`;
 }
 
+function sectionTable(records, heading) {
+  if (!records || !records.length) return "";
+  return `
+    <div class="table-wrap" style="margin-top:10px">
+      <div class="section-heading">${heading}（${records.length}）</div>
+      <table class="table">
+        <thead><tr><th>名称</th><th>类型</th><th>TTL</th><th>数据</th></tr></thead>
+        <tbody>
+          ${records
+            .map(
+              (a) => `<tr>
+                <td class="rec-name">${escapeHtml(a.name)}</td>
+                <td><span class="type-badge">${escapeHtml(a.type_name)}</span></td>
+                <td class="mono">${a.ttl}</td>
+                <td class="rec-data">${escapeHtml(a.data)}</td>
+              </tr>`
+            )
+            .join("")}
+        </tbody>
+      </table>
+    </div>`;
+}
+
 function renderDnsResult(result) {
   const box = $("#dns-result");
   const rcodeClass = `rcode-${result.rcode}`;
-  let rows = "";
-  if (result.answers && result.answers.length) {
-    rows = `
-      <div class="table-wrap" style="margin-top:10px">
-        <table class="table">
-          <thead><tr><th>名称</th><th>类型</th><th>TTL</th><th>数据</th></tr></thead>
-          <tbody>
-            ${result.answers
-              .map(
-                (a) => `<tr>
-                  <td class="rec-name">${escapeHtml(a.name)}</td>
-                  <td><span class="type-badge">${escapeHtml(a.type_name)}</span></td>
-                  <td class="mono">${a.ttl}</td>
-                  <td class="rec-data">${escapeHtml(a.data)}</td>
-                </tr>`
-              )
-              .join("")}
-          </tbody>
-        </table>
-      </div>`;
-  }
+  const isReferral =
+    result.rcode === 0 && result.aa === false &&
+    (result.authorities || []).some((a) => a.type === 2);
 
   let note = "";
-  if (result.rcode === 2) {
+  if (isReferral) {
+    note = `<div class="dns-referral-note">↪ 委派转介（Referral）：NOERROR 且 <b>AA=0</b>，应答段留空；
+      权威段给出委派点的 NS，附加段仅列 NS 目标在该委派子树内的 A 胶水记录（NS/胶水取自同一份已提交区）。</div>`;
+  } else if (result.rcode === 2) {
     note = `<div class="dns-servfail-note">⚠ 辅区已过 SOA expire（或尚无完整区域），按演练规则返回 SERVFAIL；
-      请推进同步（序列号相同会续期，序列号变化则完成传送后整区替换）以恢复应答。</div>`;
+      请推进同步（序列号相同会续期，序列号变化则完成传送后整区替换）以恢复应答。过期时连委派转介也不返回。</div>`;
   } else if (result.rcode === 3) {
-    note = `<div class="dns-servfail-note" style="color:#fde68a;background:rgba(251,191,36,.10)">该名称在本区不存在（NXDOMAIN）；过期判定优先于存在性判定。</div>`;
+    note = `<div class="dns-servfail-note" style="color:#fde68a;background:rgba(251,191,36,.10)">该名称在本区不存在（NXDOMAIN）；过期判定优先于存在性判定，委派判定优先于父区 A 记录。</div>`;
   }
 
   box.innerHTML = `
@@ -255,15 +266,61 @@ function renderDnsResult(result) {
       <div class="dns-card-head">
         <span class="rcode-badge ${rcodeClass}">${escapeHtml(result.rcode_name)}</span>
         <span class="mono dns-meta">${escapeHtml(result.query.name)} ${escapeHtml(result.query.type)}</span>
-        <span class="dns-meta">AA=${result.aa ? "1" : "0"} · ${result.elapsed_ms} ms · via ${escapeHtml(result.server)}</span>
+        <span class="dns-meta">AA=${result.aa ? "1" : "0"} · AN=${(result.answers || []).length} · NS=${(result.authorities || []).length} · AR=${(result.additionals || []).length} · ${result.elapsed_ms} ms · via ${escapeHtml(result.server)}</span>
       </div>
       ${note}
-      ${rows || (result.rcode === 0 ? `<div class="dns-servfail-note" style="color:var(--muted);background:transparent">NOERROR，但没有该类型记录。</div>` : "")}
+      ${sectionTable(result.answers, "应答段 ANSWER")}
+      ${sectionTable(result.authorities, "权威段 AUTHORITY")}
+      ${sectionTable(result.additionals, "附加段 ADDITIONAL")}
+      ${(!result.answers || !result.answers.length) && !isReferral && result.rcode === 0
+        ? `<div class="dns-servfail-note" style="color:var(--muted);background:transparent">NOERROR，但没有该类型记录。</div>`
+        : ""}
       <details class="dns-details">
         <summary>原始响应 JSON</summary>
         <pre>${escapeHtml(JSON.stringify(result, null, 2))}</pre>
       </details>
     </div>`;
+}
+
+function renderDelegations(s) {
+  const box = $("#deleg-box");
+  const delegs = s.secondary.delegations || [];
+  $("#deleg-count").textContent = `${delegs.length} 个委派点`;
+  if (!delegs.length) {
+    box.innerHTML = `<p class="muted" style="font-size:12px;margin:6px 0">已提交区中暂无区顶点以外的 NS 记录。在①用 NS 记录（名称非 <code>@</code>）即可建立委派。</p>`;
+    return;
+  }
+  box.innerHTML = delegs
+    .map((d) => {
+      const rows = d.targets
+        .map((t) => {
+          const glue = t.glue.length
+            ? t.glue.map((g) => `${g.name} A ${g.ip}（TTL ${g.ttl}）`).join("；")
+            : t.in_subtree
+              ? `<span class="text-bad">缺胶水</span>`
+              : "子树外目标，无需胶水";
+          return `<tr>
+              <td class="rec-name">${escapeHtml(t.target)}</td>
+              <td>${t.in_subtree ? "子树内" : "子树外"}</td>
+              <td class="rec-data">${glue}</td>
+            </tr>`;
+        })
+        .join("");
+      const head = d.glue_ok
+        ? `<span class="deleg-state ok">胶水检查通过</span>`
+        : `<span class="deleg-state bad">${escapeHtml(d.reject_reason || "缺胶水")}</span>`;
+      return `
+        <div class="deleg-item ${d.glue_ok ? "" : "bad"}">
+          <div class="deleg-head"><span class="mono">${escapeHtml(d.owner)}</span> ${head}</div>
+          <div class="table-wrap" style="margin-top:8px">
+            <table class="table">
+              <thead><tr><th>NS 目标</th><th>位置</th><th>A 胶水（同一份已提交区）</th></tr></thead>
+              <tbody>${rows}</tbody>
+            </table>
+          </div>
+        </div>`;
+    })
+    .join("");
 }
 
 function renderState(s) {
@@ -300,6 +357,7 @@ function renderState(s) {
 
   $("#st-dns-endpoint").textContent = s.config.dns_listen;
   renderTransfer(s.transfer);
+  renderDelegations(s);
   renderLog(s.log);
 }
 

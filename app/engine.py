@@ -118,6 +118,25 @@ def record_fqdn(rel: str, zone: str = ZONE) -> str:
     return f"{rel}.{zone}"
 
 
+def fqdn_text(value: str) -> str:
+    """Normalize a stored name (relative label or FQDN) to a lowercase FQDN
+    without the trailing dot."""
+    text = str(value or "").strip().lower().rstrip(".")
+    if text == "" or text == "@":
+        return ZONE.lower()
+    if text.endswith("." + ZONE.lower()) or text == ZONE.lower():
+        return text
+    return text
+
+
+def name_in_subtree(name: str, subtree: str) -> bool:
+    """True when `name` equals `subtree` or sits beneath it (both normalized
+    to FQDNs without trailing dots)."""
+    n = fqdn_text(name)
+    s = fqdn_text(subtree)
+    return n == s or n.endswith("." + s)
+
+
 class TransferJob:
     """One chunked zone-transfer simulation."""
 
@@ -615,6 +634,14 @@ class DrillEngine:
     def _commit_locked(self, job: TransferJob) -> None:
         zone = job.zone
         soa = dict(zone["soa"])
+
+        # 切换前检查：可见委派的 NS 目标全部位于其子树内时，必须随区带 A 胶水。
+        # 缺胶水 → 拒绝整区替换：保留旧区与 refresh/expire 截止，补齐后可重试。
+        glue_error = self._zone_glue_error_locked(zone["records"])
+        if glue_error is not None:
+            self._reject_commit_locked(job, glue_error)
+            return
+
         new_committed = {
             "serial": int(soa["serial"]),
             "soa": soa,
@@ -631,12 +658,115 @@ class DrillEngine:
         job.chunks_done = job.total_chunks
         job.current = "新区全部收齐，已整区替换并续期"
         job.finished_wall = time.time()
+        job.error = None
         self._log_locked(
             "xfer", "ok",
             f"新区收齐：serial={soa['serial']}，{len(zone['records'])} 条记录 → "
             f"整区替换上一份区域并按新 SOA 续期（expire 截止 {vt_text(self.secondary['expires_at'])}）；"
-            "此后 UDP A 查询返回新区数据。",
+            "此后 UDP A/NS/SOA 查询返回新区数据。",
         )
+
+    def _reject_commit_locked(self, job: TransferJob, message: str) -> None:
+        """Glue gate failure: refuse the switch, keep the previous committed
+        zone and its deadlines untouched."""
+        job.status = "failed"
+        job.error = message
+        job.finished_wall = time.time()
+        committed = self.secondary["committed"]
+        old_serial = committed["serial"] if committed else None
+        self._log_locked(
+            "xfer", "error",
+            f"拒绝切换（任务 {job.id}）：{message} 新区 serial={job.target_serial} 不提交；"
+            f"辅区继续保留上一份完整区域 serial={old_serial} 及其到期时间，补齐胶水后可重试断传。",
+        )
+
+    # ------------------------------------------------------------- delegations
+    def _delegations_locked(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Delegation points = NS records whose owner name is below the zone
+        apex. Apex NS declares the zone's own authoritative servers and is not
+        a delegation. Returns one entry per delegation point (apex→leaves)."""
+        by_name: dict[str, dict[str, Any]] = {}
+        for rec in records:
+            if rec["type"] != "NS" or rec["name"] == "@":
+                continue
+            owner = record_fqdn(rec["name"]).lower().rstrip(".")
+            entry = by_name.setdefault(
+                owner,
+                {"owner": owner, "owner_rel": rec["name"], "ns": [], "ttl": int(rec["ttl"])},
+            )
+            entry["ns"].append(
+                {"target": str(rec["data"]).lower().rstrip("."), "ttl": int(rec["ttl"])}
+            )
+        return [by_name[k] for k in sorted(by_name, key=lambda n: (n.count("."), n))]
+
+    def _glue_for_locked(
+        self, records: list[dict[str, Any]], target: str
+    ) -> list[dict[str, Any]]:
+        """In-zone A records whose owner name equals the NS target — the glue
+        carried in the same committed zone."""
+        wanted = fqdn_text(target)
+        glue: list[dict[str, Any]] = []
+        for rec in records:
+            if rec["type"] != "A":
+                continue
+            if record_fqdn(rec["name"]).lower().rstrip(".") == wanted:
+                glue.append({"name": wanted, "ip": rec["data"], "ttl": int(rec["ttl"])})
+        return glue
+
+    def _zone_glue_error_locked(self, records: list[dict[str, Any]]) -> str | None:
+        """The required check: a visible delegation whose NS targets are all
+        inside its own subtree must carry at least one A glue record in the
+        zone; otherwise the switch is refused."""
+        for deleg in self._delegations_locked(records):
+            targets = [ns["target"] for ns in deleg["ns"]]
+            in_subtree_targets = [t for t in targets if name_in_subtree(t, deleg["owner"])]
+            if targets and len(in_subtree_targets) == len(targets):
+                glue = [
+                    g for t in in_subtree_targets
+                    for g in self._glue_for_locked(records, t)
+                ]
+                if not glue:
+                    return (
+                        f"委派点 {deleg['owner']} 的 {len(targets)} 个 NS 目标"
+                        f"（{', '.join(targets)}）均在其子树内，却没有任何 A 胶水记录（缺胶水）。"
+                    )
+        return None
+
+    def _find_referral_locked(
+        self, qname: str, records: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        """First delegation encountered walking from the zone apex downward
+        that matches the query name — i.e. the closest-to-apex delegation
+        whose subtree contains the query name."""
+        q = fqdn_text(qname)
+        chosen: dict[str, Any] | None = None
+        for deleg in self._delegations_locked(records):
+            if not name_in_subtree(q, deleg["owner"]):
+                continue
+            if chosen is None or deleg["owner"].count(".") < chosen["owner"].count("."):
+                chosen = deleg
+        if chosen is None:
+            return None
+
+        authority: list[dict[str, Any]] = []
+        additional: list[dict[str, Any]] = []
+        for ns in chosen["ns"]:
+            target = ns["target"]
+            authority.append(
+                {"name": chosen["owner"], "type": 2, "ttl": ns["ttl"], "value": target}
+            )
+            # Glue: only NS targets inside the delegated subtree, and only A
+            # records present in this same committed zone.
+            if name_in_subtree(target, chosen["owner"]):
+                for glue in self._glue_for_locked(records, target):
+                    additional.append(
+                        {"name": target, "type": 1, "ttl": glue["ttl"], "value": glue["ip"]}
+                    )
+        return {
+            "delegation": chosen["owner"],
+            "authority": authority,
+            "additional": additional,
+        }
 
     # ------------------------------------------------------------- DNS serving
     def dns_lookup(self, qname: str, qtype: int) -> dict[str, Any]:
@@ -652,13 +782,53 @@ class DrillEngine:
                 self._log_locked(
                     "dns", "error",
                     f"UDP 查询 {qname} type={qtype} → SERVFAIL（辅区{reason}，"
-                    "不能用残缺/过期数据应答）。",
+                    "不能用残缺/过期数据应答；委派转介也不得使用过期区数据）。",
                 )
-                return {"rcode": 2, "answers": [], "health": health, "in_zone": in_zone}
+                return {
+                    "rcode": 2,
+                    "aa": True,
+                    "referral": False,
+                    "delegation": None,
+                    "answers": [],
+                    "authorities": [],
+                    "additionals": [],
+                    "health": health,
+                    "in_zone": in_zone,
+                }
 
             committed = self.secondary["committed"]
             answers: list[dict[str, Any]] = []
             rcode = 0
+
+            # 委派优先：A/NS/SOA 查询落在某委派点或其下时，按从区顶点向下遇到的
+            # 第一个委派返回 UDP 转介（即使父区在该查询名上另有 A 记录）。
+            referral: dict[str, Any] | None = None
+            if qtype in (1, 2, 6) and in_zone:
+                referral = self._find_referral_locked(q, committed["records"])
+            if referral is not None:
+                glue_desc = (
+                    "，".join(
+                        f"{g['name']}→{g['value']}" for g in referral["additional"]
+                    )
+                    or "无（NS 目标在子树外，无需胶水）"
+                )
+                ns_desc = ", ".join(spec["value"] for spec in referral["authority"])
+                self._log_locked(
+                    "dns", "ok",
+                    f"UDP 查询 {qname} type={qtype} → 转介 NOERROR（AA=0，委派点 "
+                    f"{referral['delegation']}）：权威段 NS {ns_desc}；附加段胶水 {glue_desc}。",
+                )
+                return {
+                    "rcode": 0,
+                    "aa": False,
+                    "referral": True,
+                    "delegation": referral["delegation"],
+                    "answers": [],
+                    "authorities": referral["authority"],
+                    "additionals": referral["additional"],
+                    "health": health,
+                    "in_zone": in_zone,
+                }
 
             if qtype == 1:  # A
                 for rec in committed["records"]:
@@ -690,14 +860,67 @@ class DrillEngine:
                 f"UDP 查询 {qname} type={qtype} → {rcode_name} {answer_desc}"
                 f"（辅区健康度={health}，使用 serial={committed['serial']} 的完整区域）。",
             )
-            return {"rcode": rcode, "answers": answers, "health": health, "in_zone": in_zone}
+            return {
+                "rcode": rcode,
+                "aa": True,
+                "referral": False,
+                "delegation": None,
+                "answers": answers,
+                "authorities": [],
+                "additionals": [],
+                "health": health,
+                "in_zone": in_zone,
+            }
 
     # ------------------------------------------------------------- snapshot
+    def _delegation_view_locked(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        view: list[dict[str, Any]] = []
+        for deleg in self._delegations_locked(records):
+            targets_view = []
+            all_in_subtree = True
+            all_have_glue = True
+            for ns in deleg["ns"]:
+                target = ns["target"]
+                in_subtree = name_in_subtree(target, deleg["owner"])
+                glue = self._glue_for_locked(records, target) if in_subtree else []
+                if not in_subtree:
+                    all_in_subtree = False
+                if in_subtree and not glue:
+                    all_have_glue = False
+                targets_view.append(
+                    {
+                        "target": target,
+                        "ttl": ns["ttl"],
+                        "in_subtree": in_subtree,
+                        "glue": glue,
+                        "needs_glue": in_subtree,
+                        "missing_glue": in_subtree and not glue,
+                    }
+                )
+            view.append(
+                {
+                    "owner": deleg["owner"],
+                    "ttl": deleg["ttl"],
+                    "targets": targets_view,
+                    "glue_ok": not (all_in_subtree and not all_have_glue),
+                    "reject_reason": (
+                        "全部 NS 目标均在委派子树内且无任何 A 胶水记录（缺胶水，切换将被拒绝）"
+                        if all_in_subtree and not all_have_glue
+                        else None
+                    ),
+                }
+            )
+        return view
+
     def snapshot(self) -> dict[str, Any]:
         with self.lock:
             sec = self.secondary
             committed = sec["committed"]
             health = self._health_locked()
+            transfer = self.transfer
+            transfer_glue_error: str | None = None
+            if transfer is not None and transfer.status == "failed":
+                transfer_glue_error = transfer.error
             return {
                 "zone": ZONE,
                 "clock": {"now": self.now, "text": vt_text(self.now)},
@@ -706,6 +929,9 @@ class DrillEngine:
                     "committed_serial": committed["serial"] if committed else None,
                     "committed_soa": copy.deepcopy(committed["soa"]) if committed else None,
                     "committed_records": copy.deepcopy(committed["records"]) if committed else [],
+                    "delegations": (
+                        self._delegation_view_locked(committed["records"]) if committed else []
+                    ),
                     "last_refresh_at": sec["last_refresh_at"],
                     "last_refresh_text": vt_text(sec["last_refresh_at"]),
                     "refresh_deadline": sec["refresh_deadline"],
@@ -717,6 +943,7 @@ class DrillEngine:
                     "health": health,
                 },
                 "last_check": copy.deepcopy(self.last_check),
-                "transfer": self.transfer.to_dict() if self.transfer is not None else None,
+                "transfer": transfer.to_dict() if transfer is not None else None,
+                "transfer_glue_error": transfer_glue_error,
                 "log": list(self.logs),
             }

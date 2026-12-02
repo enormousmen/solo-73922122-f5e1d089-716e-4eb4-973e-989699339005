@@ -70,7 +70,9 @@ class DnsUdpServer:
                 data,
                 answer_specs=result["answers"],
                 rcode=result["rcode"],
-                aa=True,
+                aa=bool(result.get("aa", True)),
+                authority_specs=result.get("authorities") or [],
+                additional_specs=result.get("additionals") or [],
             )
         except Exception:
             logger.exception("response build failed; sending SERVFAIL")

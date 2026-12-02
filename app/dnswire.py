@@ -195,6 +195,8 @@ def parse_dns_message(data: bytes) -> dict[str, Any]:
         "rcode_name": RCODE_NAMES.get(rcode, str(rcode)),
         "questions": questions,
         "answers": [r for r in records if r["section"] == "answer"],
+        "authorities": [r for r in records if r["section"] == "authority"],
+        "additionals": [r for r in records if r["section"] == "additional"],
         "records": records,
     }
 
@@ -222,27 +224,56 @@ def encode_rdata(rtype: int, value: Any) -> bytes:
     raise ValueError(f"演练编解码器不支持的记录类型: {rtype}")
 
 
+def _encode_name_with_compression(
+    name: str, out: bytearray, offset_map: dict[str, int]
+) -> None:
+    """Append a name, reusing a previously emitted identical full name via a
+    compression pointer. Used for referral owner names / NS targets."""
+    text = str(name).strip().rstrip(".")
+    if text == "":
+        out.append(0)
+        return
+    labels = text.split(".")
+    for i, label in enumerate(labels):
+        suffix = ".".join(labels[i:])
+        if suffix in offset_map:
+            pointer = offset_map[suffix] | 0xC000
+            out += struct.pack("!H", pointer)
+            return
+        offset_map[suffix] = len(out)
+        raw = label.encode("ascii")
+        out.append(len(raw))
+        out += raw
+    out.append(0)
+
+
 def build_response(
     query_data: bytes,
     answer_specs: list[dict[str, Any]] | None = None,
     rcode: int = 0,
     aa: bool = True,
+    authority_specs: list[dict[str, Any]] | None = None,
+    additional_specs: list[dict[str, Any]] | None = None,
 ) -> bytes:
     """Build a response echoing the first question of `query_data`.
 
-    `answer_specs` items: ``{"type": 1|2|6, "ttl": int, "value": ...}``.
-    All answer names use the compression pointer 0xC00C because the question
-    name always starts at offset 12.
+    RR specs: ``{"type": 1|2|6, "ttl": int, "value": ..., "name"?: str}``.
+    ``name`` defaults to the question name (emitted as the 0xC00C compression
+    pointer, matching the original drill behaviour). Referral NS/glue RRs use
+    their own owner names; identical names are emitted via compression
+    pointers per RFC 1035 §4.1.4.
     """
     query = parse_dns_message(query_data)
     if not query["questions"]:
         raise ValueError("查询报文没有 question")
     question = query["questions"][0]
     specs = answer_specs or []
+    authority_specs = authority_specs or []
+    additional_specs = additional_specs or []
 
     flags = 0x8000  # QR
     if aa:
-        flags |= 0x0400  # AA — 辅区对本区是权威
+        flags |= 0x0400  # AA — 辅区对本区是权威；转介报文 AA=0
     if query["flags"] & 0x0100:
         flags |= 0x0100  # RD 回显
     flags |= 0x0080  # RA
@@ -255,11 +286,14 @@ def build_response(
             flags,
             1,  # QDCOUNT
             len(specs),  # ANCOUNT
-            0,  # NSCOUNT
-            0,  # ARCOUNT
+            len(authority_specs),  # NSCOUNT
+            len(additional_specs),  # ARCOUNT
         )
     )
-    out += encode_name(question["name"])
+    # Question section: the question name starts at offset 12.
+    question_name = question["name"]
+    offset_map = {question_name.rstrip(".").lower(): 12}
+    out += encode_name(question_name)
     out += struct.pack("!HH", question["qtype"], question["qclass"])
 
     for spec in specs:
@@ -267,6 +301,17 @@ def build_response(
         ttl = int(spec.get("ttl", 0))
         rdata = encode_rdata(rtype, spec["value"])
         out += b"\xc0\x0c"  # NAME -> question name at offset 12
+        out += struct.pack("!HHIH", rtype, 1, ttl, len(rdata))
+        out += rdata
+
+    # Authority / additional sections (referrals): owner names may differ from
+    # the question name and use full name compression.
+    for spec in authority_specs + additional_specs:
+        rtype = int(spec["type"])
+        ttl = int(spec.get("ttl", 0))
+        rdata = encode_rdata(rtype, spec["value"])
+        owner = spec.get("name") or question_name
+        _encode_name_with_compression(owner, out, offset_map)
         out += struct.pack("!HHIH", rtype, 1, ttl, len(rdata))
         out += rdata
     return bytes(out)

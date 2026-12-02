@@ -103,6 +103,21 @@ def a_ips(msg: dict) -> list[str]:
     return [a["data"] for a in msg["answers"] if a["type"] == 1]
 
 
+def add_record(name: str, rtype: str, data: str, ttl: int = 300) -> dict:
+    return http("POST", "/api/primary/record",
+                {"name": name, "type": rtype, "data": data, "ttl": ttl})
+
+
+def publish_sync_wait(expect_complete: bool = True, timeout: float = 25.0) -> dict:
+    http("POST", "/api/primary/publish", {})
+    http("POST", "/api/sync", {})
+    statuses = {"complete"} if expect_complete else {"failed", "interrupted"}
+    return wait_state(
+        lambda x: x["transfer"] is not None and x["transfer"]["status"] in statuses,
+        timeout=timeout, label=f"transfer {statuses}",
+    )
+
+
 def wait_transfer_status(statuses, timeout=25.0):
     return wait_state(
         lambda s: s["transfer"] is not None and s["transfer"]["status"] in statuses,
@@ -288,12 +303,141 @@ def main() -> int:
           msg["rcode"] == 0 and a_ips(msg) == ["10.0.0.100"],
           f"{msg['rcode_name']} {a_ips(msg)}")
 
+    # ---------- Act D: delegation glue gate rejects then accepts the switch ----------
+    serial_before_d = get_state()["secondary"]["committed_serial"]
+    deadline_before_d = get_state()["secondary"]["expires_at"]
+    add_record("lab", "NS", "ns1.lab.example.test.", 3600)  # in-subtree NS, no glue yet
+    s = publish_sync_wait(expect_complete=False)
+    check("D1 glue-missing transfer failed", s["transfer"]["status"] == "failed", str(s["transfer"]))
+    check("D1 failure reports missing glue", "缺胶水" in (s["transfer"].get("error") or ""),
+          str(s["transfer"].get("error")))
+    check("D1 switch refused: old serial kept",
+          s["secondary"]["committed_serial"] == serial_before_d,
+          str(s["secondary"]["committed_serial"]))
+    check("D1 switch refused: old expire deadline kept",
+          s["secondary"]["expires_at"] == deadline_before_d,
+          f"{deadline_before_d} -> {s['secondary']['expires_at']}")
+    # Old zone still answers while the bad new zone is refused.
+    msg = dns_query("www.example.test", 1)
+    check("D1 old zone still answers after refusal", a_ips(msg) == ["10.0.0.100"], str(a_ips(msg)))
+    # No referral visible yet: the delegation was never committed.
+    msg = dns_query("lab.example.test", 2)
+    check("D1 uncommitted delegation gives no referral",
+          msg["rcode"] == 3 and msg["authorities"] == [], msg["rcode_name"])
+
+    # Retry without fixing glue -> rejected again.
+    http("POST", "/api/transfer/retry", {})
+    s = wait_state(lambda x: x["transfer"] is not None and x["transfer"]["status"] == "failed",
+                   timeout=20, label="retry failed again")
+    check("D2 retry without glue rejected again",
+          s["transfer"]["status"] == "failed" and "缺胶水" in (s["transfer"]["error"] or ""),
+          str(s["transfer"]))
+    check("D2 serial still unchanged", s["secondary"]["committed_serial"] == serial_before_d)
+
+    # Add the missing glue, publish, retry -> accepted, whole zone replaced.
+    add_record("ns1.lab", "A", "10.0.1.53", 600)
+    s = publish_sync_wait(expect_complete=True)
+    check("D3 glue added -> transfer complete", s["transfer"]["status"] == "complete",
+          str(s["transfer"]))
+    check("D3 new serial committed", s["secondary"]["committed_serial"] > serial_before_d,
+          str(s["secondary"]["committed_serial"]))
+
+    # ---------- Act E: real UDP referrals over the wire ----------
+    delegs = get_state()["secondary"]["delegations"]
+    lab = next((d for d in delegs if d["owner"] == "lab.example.test"), None)
+    check("E0 snapshot lists lab delegation glue_ok", lab is not None and lab["glue_ok"] is True,
+          str(delegs))
+
+    # E1: A query at the delegation point -> NOERROR AA=0, empty answer, NS + glue.
+    msg = dns_query("lab.example.test", 1)
+    check("E1 referral NOERROR AA=0 empty answer",
+          msg["rcode"] == 0 and msg["aa"] is False and msg["answers"] == [],
+          f"rcode={msg['rcode_name']} aa={msg['aa']} an={len(msg['answers'])}")
+    check("E1 authority lists delegation NS",
+          [a["data"] for a in msg["authorities"] if a["type"] == 2]
+          == ["ns1.lab.example.test"], str(msg["authorities"]))
+    check("E1 additional lists in-subtree A glue",
+          [(a["name"], a["data"]) for a in msg["additionals"] if a["type"] == 1]
+          == [("ns1.lab.example.test", "10.0.1.53")], str(msg["additionals"]))
+    check("E1 glue/NS share the committed zone TTLs",
+          next(a for a in msg["authorities"] if a["type"] == 2)["ttl"] == 3600
+          and next(a for a in msg["additionals"] if a["type"] == 1)["ttl"] == 600)
+
+    # E2: query beneath the delegation -> same referral.
+    msg = dns_query("host.lab.example.test", 1)
+    check("E2 sub-name A gets same referral",
+          msg["rcode"] == 0 and msg["aa"] is False and msg["answers"] == []
+          and [a["data"] for a in msg["authorities"] if a["type"] == 2]
+          == ["ns1.lab.example.test"]
+          and [a["data"] for a in msg["additionals"] if a["type"] == 1] == ["10.0.1.53"],
+          msg["rcode_name"])
+
+    # E3: NS and SOA queries at/under the delegation point also refer.
+    for qtype, qname in ((2, "lab.example.test"), (6, "host.lab.example.test")):
+        msg = dns_query(qname, qtype)
+        check(f"E3 {qname} type={qtype} referral",
+              msg["rcode"] == 0 and msg["aa"] is False and msg["answers"] == []
+              and any(a["type"] == 2 for a in msg["authorities"]),
+              msg["rcode_name"])
+
+    # E4: parent A record at the delegation name must NOT shadow the referral.
+    add_record("lab", "A", "10.0.1.99", 300)
+    s = publish_sync_wait(expect_complete=True)
+    check("E4 parent A + delegation committed", s["transfer"]["status"] == "complete")
+    msg = dns_query("lab.example.test", 1)
+    check("E4 referral beats parent A record",
+          msg["aa"] is False and msg["answers"] == []
+          and any(a["type"] == 2 for a in msg["authorities"]),
+          f"answers={msg['answers']}")
+
+    # E5: nested delegation -> first one from the apex wins.
+    add_record("deep.lab", "NS", "nsx.deep.lab.example.test.", 3600)
+    add_record("nsx.deep.lab", "A", "10.0.2.54", 300)
+    s = publish_sync_wait(expect_complete=True)
+    check("E5 nested delegation committed", s["transfer"]["status"] == "complete")
+    msg = dns_query("host.deep.lab.example.test", 1)
+    check("E5 closest-to-apex delegation lab wins",
+          msg["aa"] is False
+          and [a["name"] for a in msg["authorities"] if a["type"] == 2]
+          == ["lab.example.test"]
+          and [a["data"] for a in msg["additionals"] if a["type"] == 1] == ["10.0.1.53"],
+          str(msg["authorities"]))
+
+    # E6: external NS target needs no glue: empty additional is acceptable.
+    add_record("ext", "NS", "ns.other.example.", 3600)
+    s = publish_sync_wait(expect_complete=True)
+    check("E6 external-NS delegation accepted without glue",
+          s["transfer"]["status"] == "complete", str(s["transfer"]))
+    msg = dns_query("ext.example.test", 1)
+    check("E6 external referral NOERROR AA=0 no glue",
+          msg["rcode"] == 0 and msg["aa"] is False and msg["answers"] == []
+          and [a["data"] for a in msg["authorities"] if a["type"] == 2]
+          == ["ns.other.example"] and msg["additionals"] == [],
+          str(msg))
+
+    # E7: the web query API returns the real UDP referral sections too.
+    web_q = http("POST", "/api/dns/query", {"name": "host.lab.example.test", "type": "A"})
+    check("E7 web API exposes referral sections",
+          web_q["rcode"] == 0 and web_q["aa"] is False and web_q["answers"] == []
+          and any(a["type"] == 2 for a in web_q["authorities"])
+          and any(a["type"] == 1 for a in web_q["additionals"]),
+          str(web_q))
+
+    # E8: after expiry, even delegation names return SERVFAIL (no stale referrals).
+    http("POST", "/api/clock/advance", {"seconds": 100000})
+    s = get_state()
+    check("E8 expired health", s["secondary"]["health"] == "expired")
+    msg = dns_query("lab.example.test", 1)
+    check("E8 expired delegation query -> SERVFAIL", msg["rcode"] == 2 and msg["answers"] == []
+          and msg["authorities"] == [], msg["rcode_name"])
+
     # ---------- log sanity ----------
     logs = get_state()["log"]
     joined = "\n".join(e["msg"] for e in logs)
     for needle in ["核对 SOA", "整区替换", "中断", "续期", "SERVFAIL"]:
         check(f"event log contains {needle!r}", needle in joined)
 
+    http("POST", "/api/clock/reset", {})  # leave a clean drill state
     print(f"\n== {checks - len(failures)}/{checks} checks passed ==")
     if failures:
         print("FAILURES:")
