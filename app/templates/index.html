@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>单区辅 DNS 演练台 · Flask</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-badge">DNS</div>
+      <div>
+        <h1>单区辅 DNS 演练台</h1>
+        <p class="subtitle">Flask 控制台 · 本地 UDP 5353 应答 · 模拟主区 / SOA 核对 / 分块传送 / 虚拟时钟 / 过期 SERVFAIL</p>
+      </div>
+    </div>
+    <div class="topbadges">
+      <span class="pill pill-loading" id="badge-health">状态加载中…</span>
+      <span class="pill pill-clock mono" id="badge-clock">虚拟时钟 --</span>
+    </div>
+  </header>
+
+  <main class="grid">
+    <!-- 总览状态 -->
+    <section class="card span-3">
+      <div class="stat-row">
+        <div class="stat">
+          <label>虚拟时钟</label>
+          <strong class="mono" id="st-clock">–</strong>
+          <small id="st-clock-note">仅由「推进时钟」改变</small>
+        </div>
+        <div class="stat">
+          <label>主区 SOA Serial</label>
+          <strong class="mono" id="st-pri-serial">–</strong>
+          <small id="st-pri-soa">refresh/expire …</small>
+        </div>
+        <div class="stat">
+          <label>辅区已提交 Serial</label>
+          <strong class="mono" id="st-sec-serial">–</strong>
+          <small id="st-serial-match">–</small>
+        </div>
+        <div class="stat">
+          <label>Refresh 截止</label>
+          <strong class="mono" id="st-refresh-deadline">–</strong>
+          <small id="st-refresh-rem">–</small>
+        </div>
+        <div class="stat">
+          <label>Expire 截止（过则 SERVFAIL）</label>
+          <strong class="mono" id="st-expire-deadline">–</strong>
+          <small id="st-expire-rem">–</small>
+        </div>
+        <div class="stat">
+          <label>UDP 服务</label>
+          <strong class="mono" id="st-dns-endpoint">udp://0.0.0.0:5353</strong>
+          <small>网页查询走真实 UDP 回环</small>
+        </div>
+      </div>
+    </section>
+
+    <!-- ① 模拟主区 -->
+    <section class="card">
+      <h2>① 模拟主区 <span class="tag">Primary Zone</span></h2>
+
+      <form id="soa-form" class="soa-form" autocomplete="off">
+        <div class="field">
+          <label>Serial</label>
+          <input name="serial" type="number" min="0" max="4294967295" required>
+        </div>
+        <div class="field">
+          <label>Refresh（秒）</label>
+          <input name="refresh" type="number" min="0" required>
+        </div>
+        <div class="field">
+          <label>Retry（秒）</label>
+          <input name="retry" type="number" min="0" required>
+        </div>
+        <div class="field">
+          <label>Expire（秒）</label>
+          <input name="expire" type="number" min="0" required>
+        </div>
+        <div class="field">
+          <label>Minimum（秒）</label>
+          <input name="minimum" type="number" min="0" required>
+        </div>
+        <div class="field field-wide">
+          <label>MName / RName</label>
+          <div class="inline-inputs">
+            <input name="mname" type="text" placeholder="ns1.example.test.">
+            <input name="rname" type="text" placeholder="admin.example.test.">
+          </div>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn">应用 SOA 设置</button>
+          <button type="button" class="btn btn-primary" id="btn-publish">发布新版本（Serial +1）</button>
+        </div>
+      </form>
+      <p class="hint">改记录或 SOA 后需让 Serial 变化，辅区才会触发整区传送；Serial 相同时点同步只做续期。</p>
+
+      <h3>主区记录 <span class="tag" id="pri-count"></span></h3>
+      <div class="table-wrap">
+        <table class="table" id="pri-table">
+          <thead>
+            <tr><th>名称</th><th>类型</th><th>记录值</th><th>TTL</th><th>操作</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+
+      <form id="record-form" class="record-form" autocomplete="off">
+        <input type="hidden" name="id" value="">
+        <input name="name" type="text" placeholder="名称：www / mail / @">
+        <select name="type" aria-label="记录类型">
+          <option value="A">A</option>
+          <option value="NS">NS</option>
+        </select>
+        <input name="data" type="text" placeholder="A: 10.0.0.20 ｜ NS: ns1.example.test.">
+        <input name="ttl" type="number" min="0" value="300" class="input-ttl" title="TTL 秒">
+        <button type="submit" class="btn" id="record-submit-btn">添加记录</button>
+        <button type="button" class="btn btn-ghost" id="record-cancel-btn" hidden>取消编辑</button>
+      </form>
+    </section>
+
+    <!-- ② 同步 / 传送 / 时钟 -->
+    <section class="card">
+      <h2>② 同步与区域传送 <span class="tag">SOA Check · AXFR 模拟</span></h2>
+      <div class="btn-row wrap">
+        <button type="button" class="btn btn-primary btn-lg" id="btn-sync">核对 SOA 并同步</button>
+        <button type="button" class="btn" id="btn-pause">暂停传送</button>
+        <button type="button" class="btn" id="btn-resume">继续</button>
+        <button type="button" class="btn btn-danger" id="btn-interrupt">中断传送</button>
+        <button type="button" class="btn btn-warn" id="btn-retry">重试断传</button>
+      </div>
+
+      <div class="transfer-box" id="transfer-box">
+        <div class="transfer-head">
+          <span class="xfer-status" id="xfer-status">无传送任务</span>
+          <span class="mono xfer-pct" id="xfer-pct"></span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-bar" id="xfer-bar"></div>
+        </div>
+        <div class="transfer-meta mono" id="xfer-meta">
+          发起同步后新区按块接收；全部块收齐前，辅区始终用最后一份完整区域应答。
+        </div>
+      </div>
+
+      <h3>虚拟时钟推进</h3>
+      <div class="clock-presets">
+        <button type="button" class="btn btn-small" data-seconds="300">+5 分钟</button>
+        <button type="button" class="btn btn-small" data-seconds="600">+10 分钟</button>
+        <button type="button" class="btn btn-small" data-seconds="1800">+30 分钟</button>
+        <button type="button" class="btn btn-small" data-seconds="3600">+1 小时</button>
+        <button type="button" class="btn btn-small" data-seconds="21600">+6 小时</button>
+        <button type="button" class="btn btn-small" data-seconds="86400">+1 天</button>
+      </div>
+      <form id="clock-form" class="clock-custom" autocomplete="off">
+        <input name="seconds" type="number" min="1" placeholder="自定义推进秒数">
+        <button type="submit" class="btn">推进时钟</button>
+        <button type="button" class="btn btn-ghost" id="btn-reset">重置演练</button>
+      </form>
+      <p class="hint">时钟只影响 refresh/expire 判定，不影响传送线程的真实节奏；重置会清空全部状态与日志。</p>
+    </section>
+
+    <!-- ③ DNS 查询 + 日志 -->
+    <section class="card">
+      <h2>③ 本地 UDP A 查询 <span class="tag">dns udp/5353</span></h2>
+      <form id="dns-form" class="dns-form" autocomplete="off">
+        <input name="name" type="text" value="www.example.test" placeholder="完整查询名">
+        <select name="type" aria-label="查询类型">
+          <option value="A">A</option>
+          <option value="NS">NS</option>
+          <option value="SOA">SOA</option>
+        </select>
+        <button type="submit" class="btn btn-primary" id="dns-submit-btn">发送查询</button>
+      </form>
+      <div class="quick-chips">
+        <button type="button" class="chip" data-q="www.example.test">www</button>
+        <button type="button" class="chip" data-q="mail.example.test">mail</button>
+        <button type="button" class="chip" data-q="ns1.example.test">ns1</button>
+        <button type="button" class="chip" data-q="example.test">@ apex</button>
+      </div>
+      <div id="dns-result" class="dns-result">
+        <p class="muted">尚未查询。控制台后端会向容器内 <span class="mono">127.0.0.1:5353</span> 发送真实 UDP DNS 报文；
+          宿主也可执行 <span class="mono">python3 scripts/dig_lite.py</span> 或
+          <span class="mono">dig -p 5353 @127.0.0.1 www.example.test A</span>。</p>
+      </div>
+
+      <h3>演练事件日志 <span class="tag" id="log-count"></span></h3>
+      <div class="log-console" id="log-console" aria-live="polite"></div>
+    </section>
+
+    <!-- 引导 -->
+    <section class="card span-3 guide">
+      <h2>④ 推荐演练路径</h2>
+      <ol class="steps">
+        <li><b>基线应答：</b>直接点「发送查询」查 <code>www.example.test A</code>，应得 <span class="text-ok">NOERROR → 10.0.0.11</span>；状态卡显示「正常应答」。</li>
+        <li><b>制造过期：</b>点「+30 分钟」（默认 Expire=1800s，虚拟时间越过截止）后再查，应得 <span class="text-bad">SERVFAIL</span>，顶部健康徽章变红。</li>
+        <li><b>同序列号续期恢复：</b>点「核对 SOA 并同步」，主辅 Serial 相同即续期，Expire 截止后移；再次查询恢复 <span class="text-ok">NOERROR</span>。</li>
+        <li><b>改主区并发布：</b>在①中把 <code>www</code> 的 A 记录改为 <code>10.0.0.99</code>（点行内「编辑」），点「发布新版本（Serial +1）」，再点「核对 SOA 并同步」。</li>
+        <li><b>传送中观察：</b>进度条分块推进；此时反复查询仍是旧地址 <code>10.0.0.11</code>——上一份完整区域照常服务。点「暂停」进度冻结、「继续」恢复。</li>
+        <li><b>中断与重试：</b>点「中断传送」，任务状态变红、暂存丢弃；点「重试断传」，收齐后整区原子替换并续期，查询得到 <code>10.0.0.99</code>。</li>
+        <li><b>断传叠加过期：</b>再次改记录/发布/同步后立即中断，推进时钟越过 Expire → 查询 <span class="text-bad">SERVFAIL</span>；重试完成后新区提交并续期 → 恢复 <span class="text-ok">NOERROR</span>。</li>
+      </ol>
+    </section>
+  </main>
+
+  <footer class="footer">
+    单区辅 DNS 演练台 · 状态仅存于进程内存（重置即还原）· <code>docker compose up --build</code> 启动 · 详见 README.md
+  </footer>
+
+  <div id="toast-root" class="toast-root"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

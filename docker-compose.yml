@@ -1,0 +1,23 @@
+name: secondary-dns-drill
+
+services:
+  dns-drill:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: secondary-dns-drill:latest
+    container_name: secondary-dns-drill
+    restart: unless-stopped
+    ports:
+      # 演练控制台与 HTTP API
+      - "8000:8000/tcp"
+      # 本地辅 DNS UDP 服务，宿主可用 dig -p 5353 @127.0.0.1 ... A 查询
+      - "5353:5353/udp"
+    environment:
+      WEB_PORT: "8000"
+      DNS_HOST: "0.0.0.0"
+      DNS_PORT: "5353"
+      # 网页后端向容器内 UDP 服务发起真实报文的目标
+      DNS_QUERY_TARGET: "127.0.0.1"
+      # 模拟 AXFR 每个数据块的间隔（秒），调小可加快演练
+      TRANSFER_CHUNK_INTERVAL: "0.7"
